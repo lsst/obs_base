@@ -1,0 +1,1 @@
+Fixed addition of extra values when using TableVStack with at least one empty table.

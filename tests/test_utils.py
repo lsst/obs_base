@@ -106,7 +106,7 @@ class TestCalibDates(unittest.TestCase):
 
 
 class TableVStackTestCase(unittest.TestCase):
-    """Unit tests for lsst.pipe.base.utils.TableVStack."""
+    """Unit tests for TableVStack, formerly in pipe_base."""
 
     def setUp(self):
         self.len_table1 = 5
@@ -128,18 +128,26 @@ class TableVStackTestCase(unittest.TestCase):
                 ),
             }
         )
+        self.table_empty = astropy.table.Table(
+            {
+                "x": [],
+                "y": [],
+            }
+        )
         self.extra_values1 = {"z": -self.table1["x"]}
         self.extra_values2 = {"z": -self.table2["x"]}
 
     def test_vstack(self):
         handles = (
             InMemoryDatasetHandle(self.table1, storageClass="ArrowAstropy"),
+            InMemoryDatasetHandle(self.table_empty, storageClass="ArrowAstropy"),
             InMemoryDatasetHandle(self.table2, storageClass="ArrowAstropy"),
         )
         u_stack = TableVStack.vstack_handles(
             handles=handles,
             extra_values={
-                idx: extra_values for idx, extra_values in enumerate((self.extra_values1, self.extra_values2))
+                idx: extra_values
+                for idx, extra_values in enumerate((self.extra_values1, {}, self.extra_values2))
             },
         )
         ap_stack = astropy.table.vstack((self.table1, self.table2))

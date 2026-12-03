@@ -518,9 +518,9 @@ class TableVStack:
         handles = tuple(handles)  # guard against single-pass iterators
         # Ensure that zero length catalogs are not included
         rowcounts = tuple(handle.get(component="rowcount") for handle in handles)
-        handles = tuple(handle for handle, count in zip(handles, rowcounts) if count > 0)
 
         vstack = cls(capacity=np.sum(rowcounts))
-        for idx, handle in enumerate(handles):
-            vstack.extend(handle.get(**kwargs_get), extra_values=extra_values.get(idx))
+        for idx, (handle, rowcount) in enumerate(zip(handles, rowcounts, strict=True)):
+            if rowcount > 0:
+                vstack.extend(handle.get(**kwargs_get), extra_values=extra_values.get(idx))
         return astropy.table.Table() if vstack.result is None else vstack.result
