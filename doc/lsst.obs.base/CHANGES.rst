@@ -1,3 +1,12 @@
+obs_base 30.0.13 (2026-12-03)
+=============================
+
+Bug Fixes
+---------
+
+- Fixed addition of extra values when using ``TableVStack`` with at least one empty table. (`DM-57307 <https://rubinobs.atlassian.net/browse/DM-57307>`_)
+
+
 obs_base v30.0.12 (2026-10-27)
 ==============================
 
