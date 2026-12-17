@@ -34,6 +34,7 @@ from lsst.obs.base import RawIngestTask
 from lsst.obs.base.ingest import InconsistentExposureError
 from lsst.obs.base.ingest_tests import IngestTestBase
 from lsst.obs.base.instrument_tests import DummyCam
+from lsst.resources import ResourcePath
 from lsst.utils.introspection import get_full_type_name
 
 TESTDIR = os.path.abspath(os.path.dirname(__file__))
@@ -335,16 +336,22 @@ datastore:
             [],
         )
 
-    def testInconsistentExposureNotComparable(self):
-        """Test that a value that is not equal to itself is reported."""
+    def testConsistentExposureNaN(self):
+        """Test that NaN values are treated as equal when checking that the
+        files in an exposure are consistent.
+        """
         tmp_dir = self._make_tmp_dir()
         files = self._make_exposure_files(tmp_dir, 715)
         self._modify_sidecars(files, {"dark_time": float("nan")})
-        self.task.config.failFast = True
+        (exposure,) = self.task.prep([ResourcePath(f) for f in files])[0]
+        self.task.checkExposureConsistency(exposure)
+
+        # A NaN is still different from a number.
+        files = self._make_exposure_files(tmp_dir, 717, overrides={"dark_time": float("nan")})
+        (exposure,) = self.task.prep([ResourcePath(f) for f in files])[0]
         with self.assertRaises(InconsistentExposureError) as cm:
-            self.task.run(files, run=self.outputRun)
-        self.assertIn("DummyDataset_715", str(cm.exception))
-        self.assertIn("NaN", str(cm.exception))
+            self.task.checkExposureConsistency(exposure)
+        self.assertIn("exposure.dark_time: 30.0 (1 dataset), nan (1 dataset)", str(cm.exception))
 
     def testInconsistentExposureIndex(self):
         """Test that files described by an index file are checked for

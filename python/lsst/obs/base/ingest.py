@@ -35,11 +35,12 @@ import concurrent.futures
 import contextlib
 import json
 import logging
+import math
 import re
 import warnings
 import zipfile
 from collections import Counter, defaultdict
-from collections.abc import Callable, Iterable, Iterator, MutableMapping, Sequence, Sized
+from collections.abc import Callable, Iterable, Iterator, Mapping, MutableMapping, Sequence, Sized
 from contextlib import contextmanager
 from dataclasses import InitVar, dataclass
 from typing import Any, ClassVar, cast
@@ -113,6 +114,51 @@ def _log_msg_counter(noun: int | Sized) -> tuple[int, str]:
     else:
         num = len(noun)
     return num, "" if num == 1 else "s"
+
+
+def _records_are_equal(
+    records1: Mapping[str, DimensionRecord], records2: Mapping[str, DimensionRecord]
+) -> bool:
+    """Compare two sets of dimension records, treating NaN values as equal.
+
+    Parameters
+    ----------
+    records1 : `~collections.abc.Mapping` [`str`, \
+            `lsst.daf.butler.DimensionRecord`]
+        Dimension records keyed by dimension name.
+    records2 : `~collections.abc.Mapping` [`str`, \
+            `lsst.daf.butler.DimensionRecord`]
+        Dimension records to compare with the first set.
+
+    Returns
+    -------
+    equal : `bool`
+        `True` if both mappings have the same dimensions and every field of
+        every record is the same.
+    """
+    if records1.keys() != records2.keys():
+        return False
+    for name, record1 in records1.items():
+        if record1 == (record2 := records2[name]):
+            continue
+        fields1 = record1.toDict()
+        fields2 = record2.toDict()
+        if fields1.keys() != fields2.keys():
+            return False
+        for field, value1 in fields1.items():
+            value2 = fields2[field]
+            if value1 == value2:
+                continue
+            # NaN is never equal to itself.
+            if (
+                isinstance(value1, float)
+                and isinstance(value2, float)
+                and math.isnan(value1)
+                and math.isnan(value2)
+            ):
+                continue
+            return False
+    return True
 
 
 class InconsistentExposureError(RuntimeError):
@@ -1149,7 +1195,7 @@ class RawIngestTask(Task):
                     "exposure": self.makeExposureRecord(dataset.obsInfo, self.universe),
                     **self.makeDependencyRecords(dataset.obsInfo, self.universe),
                 }
-                if records != reference:
+                if not _records_are_equal(records, reference):
                     consistent = False
                 all_records.append(records)
 
@@ -1158,7 +1204,7 @@ class RawIngestTask(Task):
         if consistent and self._checked_records is not None:
             if (earlier := self._checked_records.get(exposure.dataId)) is None:
                 self._checked_records[exposure.dataId] = reference
-            elif earlier != reference:
+            elif not _records_are_equal(earlier, reference):
                 consistent = False
                 all_records.append(earlier)
 
@@ -1192,12 +1238,8 @@ class RawIngestTask(Task):
         if differences:
             msg += f"do not agree on the exposure metadata: {'; '.join(differences)}"
         else:
-            # Records can differ without any value appearing different if a
-            # value is not equal to itself.
-            msg += (
-                "have exposure metadata that can not be compared. "
-                "This can happen if a value is not equal to itself, such as NaN."
-            )
+            # The values that differ have the same string representation.
+            msg += "do not agree on the exposure metadata but the differences can not be reported."
         raise InconsistentExposureError(msg)
 
     def expandDataIds(self, data: RawExposureData) -> RawExposureData:
