@@ -25,6 +25,7 @@ import pickle
 import shutil
 import tempfile
 import unittest
+import unittest.mock
 
 import lsst.daf.butler.tests as butlerTests
 from lsst.daf.butler import Butler, Config, DataCoordinate, Registry
@@ -327,10 +328,50 @@ datastore:
             self.task.run(files, run=self.outputRun)
         self.assertIn("exposure_time", str(cm.exception))
         self.assertIn("DummyDataset_710", str(cm.exception))
+        self.assertIn("The 2 datasets for exposure", str(cm.exception))
+        self.assertIn("60.0 (1 dataset)", str(cm.exception))
         self.assertEqual(
             list(self.butler.registry.queryDimensionRecords("exposure", instrument="DummyCam", exposure=710)),
             [],
         )
+
+    def testInconsistentExposureNotComparable(self):
+        """Test that a value that is not equal to itself is reported."""
+        tmp_dir = self._make_tmp_dir()
+        files = self._make_exposure_files(tmp_dir, 715)
+        self._modify_sidecars(files, {"dark_time": float("nan")})
+        self.task.config.failFast = True
+        with self.assertRaises(InconsistentExposureError) as cm:
+            self.task.run(files, run=self.outputRun)
+        self.assertIn("DummyDataset_715", str(cm.exception))
+        self.assertIn("NaN", str(cm.exception))
+
+    def testInconsistentExposureIndex(self):
+        """Test that files described by an index file are checked for
+        consistency.
+        """
+        tmp_dir = self._make_tmp_dir()
+        files = self._make_exposure_files(
+            tmp_dir, 716, overrides={"exposure_time": 60.0, "exposure_time_requested": 60.0}
+        )
+        # Convert the sidecar files to a single index file.
+        metadata = {}
+        for f in files:
+            sidecar = os.path.splitext(f)[0] + ".json"
+            with open(sidecar) as fh:
+                metadata[os.path.basename(f)] = json.load(fh)
+            os.remove(sidecar)
+        first, second = metadata.values()
+        common = {k: v for k, v in first.items() if k != "__CONTENT__" and second.get(k) == v}
+        index = {"__CONTENT__": "translated", "__COMMON__": common}
+        for name, content in metadata.items():
+            index[name] = {k: v for k, v in content.items() if k != "__CONTENT__" and k not in common}
+        with open(os.path.join(tmp_dir, "_index.json"), "w") as fh:
+            json.dump(index, fh)
+
+        self.task.config.failFast = True
+        with self.assertRaises(InconsistentExposureError):
+            self.task.run([tmp_dir], run=self.outputRun, file_filter=r"\.yaml$")
 
     def testInconsistentDependencyRecord(self):
         """Test that files from one exposure that differ in a dimension
@@ -363,6 +404,178 @@ datastore:
         self.assertIsInstance(failures[0], InconsistentExposureError)
         datasets = list(self.butler.registry.queryDatasets("raw_dict", collections=self.outputRun))
         self.assertEqual({ref.dataId["exposure"] for ref in datasets}, {740})
+
+    def _modify_sidecars(self, files, changes):
+        """Modify the sidecar metadata of the given raw files.
+
+        Parameters
+        ----------
+        files : `list` [`str`]
+            The raw files.
+        changes : `dict` [`str`, `typing.Any`]
+            Metadata to change in every sidecar file.
+        """
+        for f in files:
+            sidecar = os.path.splitext(f)[0] + ".json"
+            with open(sidecar) as fh:
+                metadata = json.load(fh)
+            metadata.update(changes)
+            with open(sidecar, "w") as fh:
+                json.dump(metadata, fh)
+
+    def _check_bypass(self, exposure_id, changes, dimension):
+        """Check that an exposure whose metadata has changed since it was
+        ingested can only be ingested again if the dimension check is
+        bypassed.
+
+        Parameters
+        ----------
+        exposure_id : `int`
+            Exposure ID to use.
+        changes : `dict` [`str`, `typing.Any`]
+            Metadata to change in every file after the first ingest.
+        dimension : `str`
+            Name of the dimension whose record is expected to differ.
+        """
+        tmp_dir = self._make_tmp_dir()
+        files = self._make_exposure_files(tmp_dir, exposure_id)
+        self.task.config.failFast = True
+        self.task.run(files, run=self.outputRun)
+        (record1,) = self.butler.registry.queryDimensionRecords(
+            "exposure", instrument="DummyCam", exposure=exposure_id
+        )
+
+        # Change the metadata of both files consistently.
+        self._modify_sidecars(files, changes)
+
+        with self.assertRaises(ConflictingDefinitionError):
+            self.task.run(files, run=self.outputRun, skip_existing_exposures=True)
+
+        records = []
+        task = RawIngestTask(
+            config=RawIngestTask.ConfigClass(failFast=True),
+            butler=self.butler,
+            on_exposure_record=records.append,
+        )
+        with self.assertLogs("lsst", level="INFO") as cm:
+            task.run(files, run=self.outputRun, skip_existing_exposures=True, bypass_dimension_check=True)
+        self.assertIn(
+            f"Keeping existing {dimension} record for exposure DummyCam:DummyDataset_{exposure_id}",
+            "\n".join(cm.output),
+        )
+        self.assertEqual(records, [])
+        (record2,) = self.butler.registry.queryDimensionRecords(
+            "exposure", instrument="DummyCam", exposure=exposure_id
+        )
+        self.assertEqual(record2, record1)
+
+    def testBypassDimensionCheck(self):
+        """Test that a changed exposure record can be bypassed."""
+        self._check_bypass(750, {"exposure_time": 60.0, "exposure_time_requested": 60.0}, "exposure")
+
+    def testBypassDimensionCheckDependencyRecord(self):
+        """Test that a changed dependency record can be bypassed."""
+        self._check_bypass(755, {"observing_day_offset": 3600.0}, "day_obs")
+
+    def testBypassDimensionCheckSkipIngest(self):
+        """Test that the dimension check can be bypassed when only the
+        records are being processed.
+        """
+        tmp_dir = self._make_tmp_dir()
+        files = self._make_exposure_files(tmp_dir, 757)
+        self.task.config.failFast = True
+        self.task.run(files, run=self.outputRun)
+        (record1,) = self.butler.registry.queryDimensionRecords(
+            "exposure", instrument="DummyCam", exposure=757
+        )
+        self._modify_sidecars(files, {"exposure_time": 60.0, "exposure_time_requested": 60.0})
+        with self.assertRaises(ConflictingDefinitionError):
+            self.task.run(files, run=self.outputRun, skip_ingest=True)
+        self.task.run(files, run=self.outputRun, skip_ingest=True, bypass_dimension_check=True)
+        (record2,) = self.butler.registry.queryDimensionRecords(
+            "exposure", instrument="DummyCam", exposure=757
+        )
+        self.assertEqual(record2, record1)
+
+    def testBypassDimensionCheckNewExposure(self):
+        """Test that bypassing the dimension check still allows new
+        exposures to be defined.
+        """
+        tmp_dir = self._make_tmp_dir()
+        files = self._make_exposure_files(tmp_dir, 760)
+        self.task.config.failFast = True
+        self.task.run(files, run=self.outputRun, bypass_dimension_check=True)
+        datasets = list(self.butler.registry.queryDatasets("raw_dict", collections=self.outputRun))
+        self.assertEqual(len(datasets), 2)
+
+    def testBypassDimensionCheckInconsistent(self):
+        """Test that bypassing the dimension check does not allow
+        inconsistent files to be ingested.
+        """
+        tmp_dir = self._make_tmp_dir()
+        files = self._make_exposure_files(
+            tmp_dir, 770, overrides={"exposure_time": 60.0, "exposure_time_requested": 60.0}
+        )
+        self.task.config.failFast = True
+        with self.assertRaises(InconsistentExposureError):
+            self.task.run(files, run=self.outputRun, bypass_dimension_check=True)
+
+    def testBypassDimensionCheckWithUpdate(self):
+        """Test that bypassing the dimension check can not be combined
+        with updating the records.
+        """
+        with self.assertRaises(ValueError):
+            self.task.run([], run=self.outputRun, bypass_dimension_check=True, update_exposure_records=True)
+
+    def testBypassDimensionCheckWithUpdateIngestFiles(self):
+        """Test that ingesting a group of files directly does not allow
+        the dimension check to be bypassed whilst updating the records.
+        """
+        with self.assertRaises(ValueError):
+            self.task.ingestFiles(
+                [], run=self.outputRun, bypass_dimension_check=True, update_exposure_records=True
+            )
+
+    def testInconsistentExposureAcrossDirectories(self):
+        """Test that files for one exposure that are found in different
+        directories must be consistent, even if the dimension check is
+        bypassed.
+        """
+        dir1 = self._make_tmp_dir()
+        dir2 = self._make_tmp_dir()
+        files = self._make_exposure_files(
+            dir1, 790, overrides={"exposure_time": 60.0, "exposure_time_requested": 60.0}
+        )
+        # Move the files for the second detector to the other directory.
+        for ext in (".yaml", ".json"):
+            shutil.move(os.path.splitext(files[1])[0] + ext, dir2)
+        self.task.config.failFast = True
+        for bypass in (True, False):
+            with self.subTest(bypass=bypass), self.assertRaises(InconsistentExposureError):
+                self.task.run(
+                    [dir1, dir2],
+                    run=self.outputRun,
+                    file_filter=r"\.yaml$",
+                    bypass_dimension_check=bypass,
+                    skip_existing_exposures=True,
+                )
+            datasets = list(self.butler.registry.queryDatasets("raw_dict", collections=self.outputRun))
+            self.assertEqual({ref.dataId["detector"] for ref in datasets}, {0})
+
+    def testBypassDimensionCheckOtherErrors(self):
+        """Test that bypassing the dimension check only bypasses
+        conflicting definitions.
+        """
+        tmp_dir = self._make_tmp_dir()
+        files = self._make_exposure_files(tmp_dir, 780)
+        self.task.config.failFast = True
+        with (
+            unittest.mock.patch.object(
+                type(self.butler.registry), "syncDimensionData", side_effect=RuntimeError("database problem")
+            ),
+            self.assertRaisesRegex(RuntimeError, "database problem"),
+        ):
+            self.task.run(files, run=self.outputRun, bypass_dimension_check=True)
 
     def testBadFile(self):
         """Try to ingest a bad file."""
