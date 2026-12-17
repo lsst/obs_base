@@ -158,9 +158,19 @@ def define_visits(*args: Any, **kwargs: Any) -> None:
     "searched. Turning this off can improve performance if you know for a fact "
     "you have no indexes and you are using an object store.",
 )
+@click.option(
+    "--bypass-dimension-check/--no-bypass-dimension-check",
+    default=False,
+    help="Do not fail if an exposure record derived from the files differs from "
+    "the one already in the repository. The existing record is not modified. "
+    "The files being ingested must still be consistent with each other. "
+    "Can not be used with --update-records.",
+)
 @options_file_option()
 def ingest_raws(*args: Any, **kwargs: Any) -> None:
     """Ingest raw frames into from a directory into the butler registry."""
+    if kwargs.get("bypass_dimension_check") and kwargs.get("update_records"):
+        raise click.UsageError("--bypass-dimension-check can not be used with --update-records.")
     script.ingestRaws(*args, **kwargs)
 
 

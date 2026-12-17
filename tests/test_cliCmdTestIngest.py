@@ -54,6 +54,7 @@ class IngestRawsTestCase(CliCmdTestBase, unittest.TestCase):
             fail_fast=False,
             skip_existing=True,
             search_indexes=True,
+            bypass_dimension_check=False,
         )
 
     @staticmethod
@@ -90,6 +91,27 @@ class IngestRawsTestCase(CliCmdTestBase, unittest.TestCase):
                 config={"foo": "1", "bar": "2", "baz": "3"},
             ),
         )
+
+    def test_bypassDimensionCheck(self):
+        """Test that the dimension check can be bypassed."""
+        self.run_test(
+            ["ingest-raws", "repo", "resources", "--output-run", "out", "--bypass-dimension-check"],
+            self.makeExpected(
+                repo="repo", locations=("resources",), output_run="out", bypass_dimension_check=True
+            ),
+        )
+
+    def test_bypassDimensionCheckWithUpdate(self):
+        """Test that bypassing the dimension check and updating records
+        can not be requested together.
+        """
+        runner = LogCliRunner()
+        result = runner.invoke(
+            butlerCli,
+            ["ingest-raws", "repo", "resources", "--bypass-dimension-check", "--update-records"],
+        )
+        self.assertEqual(result.exit_code, 2, clickResultMsg(result))
+        self.assertIn("can not be used with --update-records", result.output)
 
     def test_configFile(self):
         """Test config file override."""
