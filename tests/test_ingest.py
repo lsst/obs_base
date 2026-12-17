@@ -30,6 +30,7 @@ import lsst.daf.butler.tests as butlerTests
 from lsst.daf.butler import Butler, Config, DataCoordinate, Registry
 from lsst.daf.butler.registry import ConflictingDefinitionError
 from lsst.obs.base import RawIngestTask
+from lsst.obs.base.ingest import InconsistentExposureError
 from lsst.obs.base.ingest_tests import IngestTestBase
 from lsst.obs.base.instrument_tests import DummyCam
 from lsst.utils.introspection import get_full_type_name
@@ -252,6 +253,116 @@ datastore:
         new_run = self.outputRun + "_bad_exposure"
         with self.assertRaises(ConflictingDefinitionError):
             self.task.run(files, run=new_run)
+
+    def _make_tmp_dir(self):
+        """Create a temporary directory that is removed at the end of the
+        test.
+
+        Returns
+        -------
+        tmp_dir : `str`
+            Path to the directory.
+        """
+        tmp_dir = tempfile.mkdtemp(dir=TESTDIR)
+        self.addCleanup(shutil.rmtree, tmp_dir, ignore_errors=True)
+        return tmp_dir
+
+    def _make_exposure_files(self, tmp_dir, exposure_id, overrides=None):
+        """Write two raw files with sidecar metadata for a single exposure.
+
+        Parameters
+        ----------
+        tmp_dir : `str`
+            Directory to write the files.
+        exposure_id : `int`
+            Exposure ID to use. The observation ID, group, and visit are
+            derived from this.
+        overrides : `dict` [`str`, `typing.Any`] or `None`, optional
+            Metadata to change in the sidecar file of the second file.
+
+        Returns
+        -------
+        files : `list` [`str`]
+            The two raw files, for detectors 0 and 1.
+        """
+        with open(os.path.join(INGESTDIR, "sidecar_data", "dataset_1.json")) as fh:
+            metadata = json.load(fh)
+        metadata["observation_id"] = f"DummyDataset_{exposure_id}"
+        metadata["observation_counter"] = exposure_id
+        metadata["exposure_id"] = exposure_id
+        metadata["exposure_group"] = str(exposure_id)
+        metadata["visit_id"] = exposure_id
+        files = []
+        for detector in (0, 1):
+            file_metadata = dict(metadata)
+            file_metadata["detector_num"] = detector
+            if detector == 1 and overrides:
+                file_metadata.update(overrides)
+            raw_filename = os.path.join(tmp_dir, f"dataset_{exposure_id}_{detector}.yaml")
+            shutil.copy(self.good_file, raw_filename)
+            with open(os.path.splitext(raw_filename)[0] + ".json", "w") as fh:
+                json.dump(file_metadata, fh)
+            files.append(raw_filename)
+        return files
+
+    def testConsistentExposure(self):
+        """Test that multiple files from one exposure can be ingested."""
+        tmp_dir = self._make_tmp_dir()
+        files = self._make_exposure_files(tmp_dir, 700)
+        self.task.config.failFast = True
+        self.task.run(files, run=self.outputRun)
+        datasets = list(self.butler.registry.queryDatasets("raw_dict", collections=self.outputRun))
+        self.assertEqual(len(datasets), 2)
+
+    def testInconsistentExposure(self):
+        """Test that files from one exposure with differing exposure metadata
+        are not ingested.
+        """
+        tmp_dir = self._make_tmp_dir()
+        files = self._make_exposure_files(
+            tmp_dir, 710, overrides={"exposure_time": 60.0, "exposure_time_requested": 60.0}
+        )
+        self.task.config.failFast = True
+        with self.assertRaises(InconsistentExposureError) as cm:
+            self.task.run(files, run=self.outputRun)
+        self.assertIn("exposure_time", str(cm.exception))
+        self.assertIn("DummyDataset_710", str(cm.exception))
+        self.assertEqual(
+            list(self.butler.registry.queryDimensionRecords("exposure", instrument="DummyCam", exposure=710)),
+            [],
+        )
+
+    def testInconsistentDependencyRecord(self):
+        """Test that files from one exposure that differ in a dimension
+        record the exposure depends on are not ingested.
+        """
+        tmp_dir = self._make_tmp_dir()
+        files = self._make_exposure_files(tmp_dir, 720, overrides={"exposure_group": "other"})
+        self.task.config.failFast = True
+        with self.assertRaises(InconsistentExposureError):
+            self.task.run(files, run=self.outputRun)
+
+    def testInconsistentExposureNoFailFast(self):
+        """Test that an inconsistent exposure does not prevent other
+        exposures from being ingested.
+        """
+        tmp_dir = self._make_tmp_dir()
+        bad = self._make_exposure_files(
+            tmp_dir, 730, overrides={"exposure_time": 60.0, "exposure_time_requested": 60.0}
+        )
+        good = self._make_exposure_files(tmp_dir, 740)
+        failures = []
+        task = RawIngestTask(
+            config=RawIngestTask.ConfigClass(),
+            butler=self.butler,
+            on_ingest_failure=lambda exposure, exc: failures.append(exc),
+        )
+        with self.assertRaises(RuntimeError):
+            task.run(bad + good, run=self.outputRun)
+        self.assertEqual(len(failures), 1)
+        self.assertIsInstance(failures[0], InconsistentExposureError)
+        datasets = list(self.butler.registry.queryDatasets("raw_dict", collections=self.outputRun))
+        self.assertEqual({ref.dataId["exposure"] for ref in datasets}, {740})
 
     def testBadFile(self):
         """Try to ingest a bad file."""

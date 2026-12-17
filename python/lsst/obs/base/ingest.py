@@ -22,6 +22,7 @@
 from __future__ import annotations
 
 __all__ = (
+    "InconsistentExposureError",
     "RawExposureData",
     "RawFileData",
     "RawFileDatasetInfo",
@@ -37,7 +38,7 @@ import logging
 import re
 import warnings
 import zipfile
-from collections import defaultdict
+from collections import Counter, defaultdict
 from collections.abc import Callable, Iterable, Iterator, MutableMapping, Sequence, Sized
 from contextlib import contextmanager
 from dataclasses import InitVar, dataclass
@@ -111,6 +112,12 @@ def _log_msg_counter(noun: int | Sized) -> tuple[int, str]:
     else:
         num = len(noun)
     return num, "" if num == 1 else "s"
+
+
+class InconsistentExposureError(RuntimeError):
+    """Exception raised when the files being ingested for a single exposure
+    do not agree on the exposure metadata.
+    """
 
 
 class IngestMetrics(BaseModel):
@@ -1103,6 +1110,75 @@ class RawIngestTask(Task):
             )
         return records
 
+    def checkExposureConsistency(self, exposure: RawExposureData) -> None:
+        """Check that all the files in an exposure agree on the dimension
+        records for that exposure.
+
+        Parameters
+        ----------
+        exposure : `RawExposureData`
+            A structure containing information about the exposure to be
+            ingested.  Must have `RawExposureData.record` populated.
+
+        Raises
+        ------
+        InconsistentExposureError
+            Raised if the exposure record or any of the records that the
+            exposure depends on differ between files.
+        """
+        assert exposure.record is not None, "Should be guaranteed by prep()"
+        reference = {"exposure": exposure.record, **exposure.dependencyRecords}
+
+        all_records = []
+        consistent = True
+        for file in exposure.files:
+            for dataset in file.datasets:
+                records = {
+                    "exposure": self.makeExposureRecord(dataset.obsInfo, self.universe),
+                    **self.makeDependencyRecords(dataset.obsInfo, self.universe),
+                }
+                if records != reference:
+                    consistent = False
+                all_records.append(records)
+
+        if consistent:
+            return
+
+        # Count how many times each distinct value of each field is seen.
+        values: dict[str, Counter[str]] = defaultdict(Counter)
+        for records in all_records:
+            for dimension in reference.keys() | records.keys():
+                if (record := records.get(dimension)) is None:
+                    values[dimension][repr(None)] += 1
+                    continue
+                for field, value in record.toDict().items():
+                    values[f"{dimension}.{field}"][repr(value)] += 1
+
+        differences = []
+        for name in sorted(values):
+            counter = values[name]
+            if len(counter) > 1:
+                counts = ", ".join(
+                    f"{value} ({n} dataset{'' if n == 1 else 's'})" for value, n in counter.most_common()
+                )
+                differences.append(f"{name}: {counts}")
+
+        n_datasets = len(all_records)
+        msg = (
+            f"The {n_datasets} dataset{'' if n_datasets == 1 else 's'} for exposure "
+            f"{exposure.record.instrument}:{exposure.record.obs_id} "
+        )
+        if differences:
+            msg += f"do not agree on the exposure metadata: {'; '.join(differences)}"
+        else:
+            # Records can differ without any value appearing different if a
+            # value is not equal to itself.
+            msg += (
+                "have exposure metadata that can not be compared. "
+                "This can happen if a value is not equal to itself, such as NaN."
+            )
+        raise InconsistentExposureError(msg)
+
     def expandDataIds(self, data: RawExposureData) -> RawExposureData:
         """Expand the data IDs associated with a raw exposure.
 
@@ -1507,6 +1583,7 @@ class RawIngestTask(Task):
                         str(exposure.record.id),
                     ),
                 ):
+                    self.checkExposureConsistency(exposure)
                     for name, record in exposure.dependencyRecords.items():
                         self.butler.registry.syncDimensionData(name, record, update=update_exposure_records)
                     inserted_or_updated = self.butler.registry.syncDimensionData(
