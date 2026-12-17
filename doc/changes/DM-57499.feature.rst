@@ -1,0 +1,4 @@
+* Raw ingest now checks that all the files from an exposure that are being ingested together result in the same exposure record, and fails that exposure with ``InconsistentExposureError`` if they do not.
+  Previously the first file was used to define the record without comparing it to the others.
+* Added ``--bypass-dimension-check`` option to ``butler ingest-raws`` (``bypass_dimension_check`` parameter to ``RawIngestTask.run``) to allow raw files to be ingested when the exposure record derived from the files differs from the record in the repository.
+  The existing record is not modified.

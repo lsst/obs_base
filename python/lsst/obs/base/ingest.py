@@ -22,6 +22,7 @@
 from __future__ import annotations
 
 __all__ = (
+    "InconsistentExposureError",
     "RawExposureData",
     "RawFileData",
     "RawFileDatasetInfo",
@@ -34,11 +35,12 @@ import concurrent.futures
 import contextlib
 import json
 import logging
+import math
 import re
 import warnings
 import zipfile
-from collections import defaultdict
-from collections.abc import Callable, Iterable, Iterator, MutableMapping, Sequence, Sized
+from collections import Counter, defaultdict
+from collections.abc import Callable, Iterable, Iterator, Mapping, MutableMapping, Sequence, Sized
 from contextlib import contextmanager
 from dataclasses import InitVar, dataclass
 from typing import Any, ClassVar, cast
@@ -64,6 +66,7 @@ from lsst.daf.butler import (
     Timespan,
 )
 from lsst.daf.butler.datastores.file_datastore.retrieve_artifacts import ZipIndex
+from lsst.daf.butler.registry import ConflictingDefinitionError
 from lsst.pex.config import ChoiceField, Config, Field
 from lsst.pipe.base import Instrument, Task
 from lsst.resources import ResourcePath, ResourcePathExpression
@@ -111,6 +114,57 @@ def _log_msg_counter(noun: int | Sized) -> tuple[int, str]:
     else:
         num = len(noun)
     return num, "" if num == 1 else "s"
+
+
+def _records_are_equal(
+    records1: Mapping[str, DimensionRecord], records2: Mapping[str, DimensionRecord]
+) -> bool:
+    """Compare two sets of dimension records, treating NaN values as equal.
+
+    Parameters
+    ----------
+    records1 : `~collections.abc.Mapping` [`str`, \
+            `lsst.daf.butler.DimensionRecord`]
+        Dimension records keyed by dimension name.
+    records2 : `~collections.abc.Mapping` [`str`, \
+            `lsst.daf.butler.DimensionRecord`]
+        Dimension records to compare with the first set.
+
+    Returns
+    -------
+    equal : `bool`
+        `True` if both mappings have the same dimensions and every field of
+        every record is the same.
+    """
+    if records1.keys() != records2.keys():
+        return False
+    for name, record1 in records1.items():
+        if record1 == (record2 := records2[name]):
+            continue
+        fields1 = record1.toDict()
+        fields2 = record2.toDict()
+        if fields1.keys() != fields2.keys():
+            return False
+        for field, value1 in fields1.items():
+            value2 = fields2[field]
+            if value1 == value2:
+                continue
+            # NaN is never equal to itself.
+            if (
+                isinstance(value1, float)
+                and isinstance(value2, float)
+                and math.isnan(value1)
+                and math.isnan(value2)
+            ):
+                continue
+            return False
+    return True
+
+
+class InconsistentExposureError(RuntimeError):
+    """Exception raised when the files being ingested for a single exposure
+    do not agree on the exposure metadata.
+    """
 
 
 class IngestMetrics(BaseModel):
@@ -361,6 +415,11 @@ class RawIngestTask(Task):
         self._on_metadata_failure = on_metadata_failure
         self._on_ingest_failure = on_ingest_failure
         self.progress = Progress("obs.base.RawIngestTask")
+
+        # Records for exposures that have been checked by earlier groups of
+        # files in a single call to run(). `None` if groups are not being
+        # tracked.
+        self._checked_records: dict[DataCoordinate, dict[str, DimensionRecord]] | None = None
 
         # Import all the instrument classes so that we ensure that we
         # have all the relevant metadata translators loaded.
@@ -1103,6 +1162,86 @@ class RawIngestTask(Task):
             )
         return records
 
+    def checkExposureConsistency(self, exposure: RawExposureData) -> None:
+        """Check that all the files in an exposure agree on the dimension
+        records for that exposure.
+
+        Parameters
+        ----------
+        exposure : `RawExposureData`
+            A structure containing information about the exposure to be
+            ingested.  Must have `RawExposureData.record` populated.
+
+        Raises
+        ------
+        InconsistentExposureError
+            Raised if the exposure record or any of the records that the
+            exposure depends on differ between files.
+
+        Notes
+        -----
+        If the files given to `run` are ingested as multiple groups, the
+        records are also compared with those from files of the same exposure
+        that were in an earlier group.
+        """
+        assert exposure.record is not None, "Should be guaranteed by prep()"
+        reference = {"exposure": exposure.record, **exposure.dependencyRecords}
+
+        all_records = []
+        consistent = True
+        for file in exposure.files:
+            for dataset in file.datasets:
+                records = {
+                    "exposure": self.makeExposureRecord(dataset.obsInfo, self.universe),
+                    **self.makeDependencyRecords(dataset.obsInfo, self.universe),
+                }
+                if not _records_are_equal(records, reference):
+                    consistent = False
+                all_records.append(records)
+
+        # Files from the same exposure that were found in an earlier group
+        # must also agree with these.
+        if consistent and self._checked_records is not None:
+            if (earlier := self._checked_records.get(exposure.dataId)) is None:
+                self._checked_records[exposure.dataId] = reference
+            elif not _records_are_equal(earlier, reference):
+                consistent = False
+                all_records.append(earlier)
+
+        if consistent:
+            return
+
+        # Count how many times each distinct value of each field is seen.
+        values: dict[str, Counter[str]] = defaultdict(Counter)
+        for records in all_records:
+            for dimension in reference.keys() | records.keys():
+                if (record := records.get(dimension)) is None:
+                    values[dimension][repr(None)] += 1
+                    continue
+                for field, value in record.toDict().items():
+                    values[f"{dimension}.{field}"][repr(value)] += 1
+
+        differences = []
+        for name in sorted(values):
+            counter = values[name]
+            if len(counter) > 1:
+                counts = ", ".join(
+                    f"{value} ({n} dataset{'' if n == 1 else 's'})" for value, n in counter.most_common()
+                )
+                differences.append(f"{name}: {counts}")
+
+        n_datasets = len(all_records)
+        msg = (
+            f"The {n_datasets} dataset{'' if n_datasets == 1 else 's'} for exposure "
+            f"{exposure.record.instrument}:{exposure.record.obs_id} "
+        )
+        if differences:
+            msg += f"do not agree on the exposure metadata: {'; '.join(differences)}"
+        else:
+            # The values that differ have the same string representation.
+            msg += "do not agree on the exposure metadata but the differences can not be reported."
+        raise InconsistentExposureError(msg)
+
     def expandDataIds(self, data: RawExposureData) -> RawExposureData:
         """Expand the data IDs associated with a raw exposure.
 
@@ -1378,6 +1517,60 @@ class RawIngestTask(Task):
 
         return datasets
 
+    def _sync_dimension_record(
+        self,
+        name: str,
+        record: DimensionRecord,
+        exposure: RawExposureData,
+        *,
+        update: bool,
+        bypass_dimension_check: bool,
+    ) -> bool | dict[str, Any]:
+        """Ensure that a dimension record for an exposure is in the registry.
+
+        Parameters
+        ----------
+        name : `str`
+            Name of the dimension.
+        record : `lsst.daf.butler.DimensionRecord`
+            The record to insert or compare with the existing record.
+        exposure : `RawExposureData`
+            The exposure this record is associated with. Used for log
+            messages.
+        update : `bool`
+            If `True`, update an existing record that differs.
+        bypass_dimension_check : `bool`
+            If `True`, an existing record that differs is not an error and
+            is left unchanged.
+
+        Returns
+        -------
+        inserted_or_updated : `bool` or `dict`
+            The value returned by
+            `lsst.daf.butler.Registry.syncDimensionData`. `False` if the
+            existing record differs and the check was bypassed.
+
+        Raises
+        ------
+        lsst.daf.butler.registry.ConflictingDefinitionError
+            Raised if the existing record differs, it is not being updated,
+            and the check is not being bypassed.
+        """
+        try:
+            return self.butler.registry.syncDimensionData(name, record, update=update)
+        except ConflictingDefinitionError as e:
+            if not bypass_dimension_check:
+                raise
+            assert exposure.record is not None, "Should be guaranteed by prep()"
+            self.log.info(
+                "Keeping existing %s record for exposure %s:%s that differs from files being ingested: %s",
+                name,
+                exposure.record.instrument,
+                exposure.record.obs_id,
+                e,
+            )
+            return False
+
     def ingestFiles(
         self,
         files: Sequence[ResourcePath],
@@ -1390,6 +1583,7 @@ class RawIngestTask(Task):
         track_file_attrs: bool = True,
         search_indexes: bool = True,
         skip_ingest: bool = False,
+        bypass_dimension_check: bool = False,
     ) -> tuple[list[DatasetRef], list[ResourcePath], int, int, int]:
         """Ingest files into a Butler data repository.
 
@@ -1441,6 +1635,13 @@ class RawIngestTask(Task):
             Set this to `True` to do metadata extraction and dimension record
             updates without attempting to re-ingest. This can be useful if
             there has been a metadata correction associated with an exposure.
+        bypass_dimension_check : `bool`, optional
+            If `True` (`False` is default), do not fail if the exposure record
+            derived from the files, or a record it depends on, differs from
+            the record that is already in the registry. The existing record is
+            never modified. The files being ingested for an exposure must
+            still agree with each other. Can not be used with
+            ``update_exposure_records=True``.
 
         Returns
         -------
@@ -1455,6 +1656,9 @@ class RawIngestTask(Task):
         n_ingests_failed : `int`
             Number of exposures that failed when ingesting raw datasets.
         """
+        if bypass_dimension_check and update_exposure_records:
+            raise ValueError("Can not bypass the dimension check and also update the exposure records.")
+
         created_pool = False
         if pool is None and num_workers > 1:
             pool = concurrent.futures.ThreadPoolExecutor(max_workers=num_workers)
@@ -1507,12 +1711,21 @@ class RawIngestTask(Task):
                         str(exposure.record.id),
                     ),
                 ):
+                    self.checkExposureConsistency(exposure)
                     for name, record in exposure.dependencyRecords.items():
-                        self.butler.registry.syncDimensionData(name, record, update=update_exposure_records)
-                    inserted_or_updated = self.butler.registry.syncDimensionData(
+                        self._sync_dimension_record(
+                            name,
+                            record,
+                            exposure,
+                            update=update_exposure_records,
+                            bypass_dimension_check=bypass_dimension_check,
+                        )
+                    inserted_or_updated = self._sync_dimension_record(
                         "exposure",
                         exposure.record,
+                        exposure,
                         update=update_exposure_records,
+                        bypass_dimension_check=bypass_dimension_check,
                     )
                 if inserted_or_updated is not False:
                     with self.metrics.collect_metric(
@@ -1616,6 +1829,7 @@ class RawIngestTask(Task):
         search_indexes: bool = True,
         num_workers: int = 1,
         skip_ingest: bool = False,
+        bypass_dimension_check: bool = False,
     ) -> list[DatasetRef]:
         """Ingest files into a Butler data repository.
 
@@ -1681,6 +1895,13 @@ class RawIngestTask(Task):
             Set this to `True` to do metadata extraction and dimension record
             updates without attempting to re-ingest. This can be useful if
             there has been a metadata correction associated with an exposure.
+        bypass_dimension_check : `bool`, optional
+            If `True` (`False` is default), do not fail if the exposure record
+            derived from the files, or a record it depends on, differs from
+            the record that is already in the registry. The existing record is
+            never modified. The files being ingested for an exposure must
+            still agree with each other. Can not be used with
+            ``update_exposure_records=True``.
 
         Returns
         -------
@@ -1700,6 +1921,9 @@ class RawIngestTask(Task):
         if pool and not isinstance(pool, concurrent.futures.ThreadPoolExecutor):
             raise ValueError(f"This parameter must now be a ThreadPoolExecutor but was given {pool}.")
 
+        if bypass_dimension_check and update_exposure_records:
+            raise ValueError("Can not bypass the dimension check and also update the exposure records.")
+
         if processes is not None:
             warnings.warn(
                 "Processes parameter is deprecated. Please use num_workers parameter.",
@@ -1717,23 +1941,30 @@ class RawIngestTask(Task):
         ingest_duration = 0.0
         if group_files:
             with time_this(log=self.log, msg="Processing ingest groups") as timer:
-                for group in ResourcePath.findFileResources(files, file_filter, group_files):
-                    new_refs, bad, n_exp, n_exp_fail, n_ingest_fail = self.ingestFiles(
-                        tuple(group),
-                        pool=pool,
-                        num_workers=num_workers,
-                        run=run,
-                        skip_existing_exposures=skip_existing_exposures,
-                        update_exposure_records=update_exposure_records,
-                        track_file_attrs=track_file_attrs,
-                        search_indexes=search_indexes,
-                        skip_ingest=skip_ingest,
-                    )
-                    refs.extend(new_refs)
-                    bad_files.extend(bad)
-                    n_exposures += n_exp
-                    n_exposures_failed += n_exp_fail
-                    n_ingests_failed += n_ingest_fail
+                # An exposure can be split across groups so the groups must
+                # be checked against each other.
+                self._checked_records = {}
+                try:
+                    for group in ResourcePath.findFileResources(files, file_filter, group_files):
+                        new_refs, bad, n_exp, n_exp_fail, n_ingest_fail = self.ingestFiles(
+                            tuple(group),
+                            pool=pool,
+                            num_workers=num_workers,
+                            run=run,
+                            skip_existing_exposures=skip_existing_exposures,
+                            update_exposure_records=update_exposure_records,
+                            track_file_attrs=track_file_attrs,
+                            search_indexes=search_indexes,
+                            skip_ingest=skip_ingest,
+                            bypass_dimension_check=bypass_dimension_check,
+                        )
+                        refs.extend(new_refs)
+                        bad_files.extend(bad)
+                        n_exposures += n_exp
+                        n_exposures_failed += n_exp_fail
+                        n_ingests_failed += n_ingest_fail
+                finally:
+                    self._checked_records = None
             ingest_duration = timer.duration
         else:
             with time_this(log=self.log, msg="Ingesting all files in one batch") as timer:
@@ -1747,6 +1978,7 @@ class RawIngestTask(Task):
                     track_file_attrs=track_file_attrs,
                     search_indexes=search_indexes,
                     skip_ingest=skip_ingest,
+                    bypass_dimension_check=bypass_dimension_check,
                 )
             ingest_duration = timer.duration
 

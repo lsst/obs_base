@@ -40,6 +40,7 @@ def ingestRaws(
     update_records: bool = False,
     skip_existing: bool = False,
     search_indexes: bool = True,
+    bypass_dimension_check: bool = False,
 ) -> None:
     """Ingest raw frames into the butler registry.
 
@@ -83,6 +84,10 @@ def ingestRaws(
         Control whether raw ingest will search for per-directory index files
         or not. Disabling this can improve performance if you know that there
         are no indexes.
+    bypass_dimension_check : `bool`, optional
+        Control whether an exposure record derived from the files is allowed
+        to differ from the record already in the repository. The existing
+        record is not modified. Can not be used with ``update_records``.
 
     Raises
     ------
@@ -113,4 +118,5 @@ def ingestRaws(
             update_exposure_records=update_records,
             skip_existing_exposures=skip_existing,
             search_indexes=search_indexes,
+            bypass_dimension_check=bypass_dimension_check,
         )
