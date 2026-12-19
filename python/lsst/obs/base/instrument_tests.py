@@ -43,7 +43,7 @@ from typing import TYPE_CHECKING, Any, ClassVar
 
 from pydantic import BaseModel
 
-from lsst.daf.butler import CollectionType, DataId, DatasetType
+from lsst.daf.butler import CollectionType, DataId, DatasetType, Registry
 from lsst.daf.butler.formatters.yaml import YamlFormatter
 from lsst.daf.butler.tests.utils import create_populated_sqlite_registry
 from lsst.obs.base import FilterDefinition, FilterDefinitionCollection, Instrument
@@ -58,7 +58,7 @@ if TYPE_CHECKING:
     import lsst.afw.geom
     import lsst.geom
     import lsst.pex.config
-    from lsst.daf.butler import Butler, Formatter, FormatterV2, Registry
+    from lsst.daf.butler import Butler, Formatter, FormatterV2
 
 DUMMY_FILTER_DEFINITIONS = FilterDefinitionCollection(
     FilterDefinition(physical_filter="dummy_u", band="u"),
