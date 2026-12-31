@@ -465,7 +465,13 @@ class TableVStack:
                 in_col = table[name]
                 if out_col.dtype != in_col.dtype:
                     raise TypeError(f"Type mismatch on column {name!r}: {out_col.dtype} != {in_col.dtype}.")
-                self.result[name][slicer] = table[name]
+                if isinstance(in_col, astropy.table.MaskedColumn) and not isinstance(
+                    out_col, astropy.table.MaskedColumn
+                ):
+                    # An assignment to a column without a mask would turn the
+                    # missing values into valid ones.
+                    self.result.replace_column(name, astropy.table.MaskedColumn(out_col, copy=False))
+                self.result[name][slicer] = in_col
             for name, values in extra_values.items():
                 self.set_extra_values(
                     table=self.result,

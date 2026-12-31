@@ -1,1 +1,3 @@
 Fixed ``butler update-exposures-from-raws`` for a ``--where`` expression with ``OR``, which also found raws of other instruments.
+
+``TableVStack`` now keeps missing values if the first table has none in that column.
