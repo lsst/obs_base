@@ -137,6 +137,46 @@ class TableVStackTestCase(unittest.TestCase):
         self.extra_values1 = {"z": -self.table1["x"]}
         self.extra_values2 = {"z": -self.table2["x"]}
 
+    def test_vstack_masked(self):
+        """Test that missing values stay missing for any order of tables."""
+        complete = astropy.table.Table(
+            {
+                "number": np.array([5, 6, 7]),
+                "flux": np.array([1.0, 2.0, 3.0]),
+                "flag": np.array([False, True, False]),
+                "name": np.array(["a", "b", "c"]),
+            }
+        )
+        mask = [False, True, False]
+        partial = astropy.table.Table(
+            {
+                "number": np.ma.masked_array([8, -1, 9], mask=mask),
+                "flux": np.ma.masked_array([4.0, np.nan, 5.0], mask=mask),
+                "flag": np.ma.masked_array([True, True, False], mask=mask),
+                "name": np.ma.masked_array(["d", "", "f"], mask=mask),
+            }
+        )
+        for tables in (
+            (partial, complete),
+            (complete, partial),
+            (complete, partial, complete),
+            (complete, complete),
+        ):
+            stacked = TableVStack.vstack_handles(
+                [InMemoryDatasetHandle(table, storageClass="ArrowAstropy") for table in tables]
+            )
+            expected = astropy.table.vstack(tables)
+            for name in expected.colnames:
+                with self.subTest(name=name, partial=[table is partial for table in tables]):
+                    np.testing.assert_array_equal(
+                        np.ma.getmaskarray(np.ma.asarray(stacked[name])),
+                        np.ma.getmaskarray(np.ma.asarray(expected[name])),
+                    )
+                    self.assertEqual(
+                        np.ma.asarray(stacked[name]).tolist(), np.ma.asarray(expected[name]).tolist()
+                    )
+                    self.assertIs(type(stacked[name]), type(expected[name]))
+
     def test_vstack(self):
         handles = (
             InMemoryDatasetHandle(self.table1, storageClass="ArrowAstropy"),

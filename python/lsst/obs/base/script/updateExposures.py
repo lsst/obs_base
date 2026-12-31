@@ -111,7 +111,7 @@ def updateExposures(
 
         # Constrain the query by instrument. The QueryDatasets class does
         # not allow kwargs overrides.
-        where = where + f" AND instrument = '{instr_.getName()}'"
+        where = f"({where}) AND instrument = '{instr_.getName()}'"
 
         # Query for datasets.
         query = QueryDatasets(
