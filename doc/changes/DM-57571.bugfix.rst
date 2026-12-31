@@ -1,0 +1,1 @@
+Fixed ``butler update-exposures-from-raws`` for a ``--where`` expression with ``OR``, which also found raws of other instruments.
